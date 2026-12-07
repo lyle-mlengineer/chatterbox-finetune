@@ -14,7 +14,9 @@ def _parse(*argv):
 
 
 def test_subcommands_exist():
-    assert set(cli.COMMANDS) == {"env", "data", "model", "train", "eval", "export", "status", "doctor", "all"}
+    assert set(cli.COMMANDS) == {
+        "env", "data", "model", "check", "preflight", "train", "eval", "export", "status", "doctor", "all",
+    }
 
 
 def test_defaults():
@@ -205,3 +207,25 @@ def test_fresh_archives_the_previous_run(paths, monkeypatch):
 def test_train_data_and_model_paths_come_from_the_run_name(tmp_path):
     args = _parse("export", "--artifacts", str(tmp_path / "a"), "--run", "other")
     assert args.run == "other"
+
+
+def test_check_command_defaults():
+    args = _parse("check")
+    assert args.command == "check"
+    assert args.steps == 3           # real optimizer steps, not "dry run"
+    assert args.no_generate is False  # the audio smoke test runs by default
+
+
+def test_train_runs_an_optional_pre_flight():
+    args = _parse("train")
+    assert args.skip_check is False, "training must test the model first by default"
+    assert _parse("train", "--skip-check").skip_check is True
+
+
+def test_all_can_skip_the_check_and_the_dry_run_skips_it_anyway():
+    assert _parse("all").skip_check is False
+    assert _parse("all", "--skip-check").skip_check is True
+
+
+def test_preflight_alias_points_at_the_same_handler():
+    assert cli.COMMANDS["preflight"] is cli.COMMANDS["check"]

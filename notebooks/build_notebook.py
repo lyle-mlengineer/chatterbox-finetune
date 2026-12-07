@@ -36,7 +36,7 @@ tokens). `ve.pt` (voice encoder) and `s3gen.pt` (vocoder) stay frozen, so the au
 quality cannot regress — only *who* and *which accent* changes.
 
 **Time budget on a free T4:** ~6 min setup + ~2 min data + ~3 min model download +
-**~35–55 min for 600 steps** + ~5 min eval. A free Colab session (~3–4 h with a GPU)
+**~1 min pre-flight check** + **~35–55 min for 600 steps** + ~5 min eval. A free Colab session (~3–4 h with a GPU)
 fits the whole thing with room to spare. Artifacts live on Google Drive, so a
 disconnect costs at most 100 steps.
 """
@@ -141,10 +141,61 @@ shapes and peak VRAM. If this passes, training will fit.
     ),
     md(
         """
-## 7. Train
+## 7. Test the model **before** training
+
+`check` loads the real weights and runs them end to end:
+
+| check | what it proves |
+|---|---|
+| gpu | CUDA is there, bf16 vs fp16 is right for this card |
+| chatterbox | the wheel imports, and whether it needs the T3 weight swap |
+| weights | `ve.pt` / `s3gen.pt` / tokenizer / base T3 are all present |
+| data | manifests parse, and the first clip decodes as 16 kHz audio |
+| features | one clip really becomes the five tensors T3 trains on |
+| **generate** | the **raw** model speaks one Sheng sentence → `preflight/baseline_raw.wav` |
+| **train-step** | 3 real optimizer steps: loss finite, gradients flow, **weights change** |
+
+If `generate` is the "before" audio, `eval --ab` in section 8 is the "after". Listen to
+both once you are done — that is the entire claim of this project.
+
+Takes about a minute on a T4. `train` also runs it automatically (`--skip-check` to bypass).
+"""
+    ),
+    code(
+        """
+!sheng-chatterbox check
+"""
+    ),
+    code(
+        """
+# play the raw baseline now, so the comparison later is honest
+import glob
+from IPython.display import Audio, display
+from pathlib import Path
+
+base = Path("/content/drive/MyDrive/chatterbox-sheng/preflight/baseline_raw.wav")
+print("baseline exists:", base.exists())
+if base.exists():
+    display(Audio(str(base)))
+print("")
+print(open("/content/drive/MyDrive/chatterbox-sheng/preflight/report.md").read())
+"""
+    ),
+    md(
+        """
+## 8. Train
 
 ~600 optimizer steps at an effective batch of 8. `--max-hours` stops cleanly before
 Colab kills the session; re-running the cell resumes from `latest/`.
+
+**What you should see while it runs:**
+
+* a featurisation pass first (`[train] featurising clips: 100%|…| 38/38`) — the first epoch
+  would otherwise look frozen;
+* the driver's own progress line every 10 s, which survives having the trainer's output
+  redirected to a log file:
+  `[train] ████████░░░░░░░░░░░░░░░░ 214/600  36% · loss 1.9421 · 4.21 s/step · eta 27m 05s`
+* the trainer's step bar with loss and ETA (`--progress on|off|auto`).
 
 > Re-running this cell after a disconnect is **the** workflow: it resumes, it does not restart.
 """
@@ -161,7 +212,7 @@ Colab kills the session; re-running the cell resumes from `latest/`.
     ),
     md(
         """
-## 8. Compare raw vs fine-tuned
+## 9. Compare raw vs fine-tuned
 
 `eval --ab` renders the same five prompts with **both** models, using the same
 reference clip and the same knobs, and writes `eval.json` / `eval.md`.
@@ -199,7 +250,7 @@ for prompt in results["prompts"].get("base", {}):
             print(label, "failed:", info.get("error"))
 """
     ),
-    md("## 9. Export the loadable model directory"),
+    md("## 10. Export the loadable model directory"),
     code(
         """
 !sheng-chatterbox export --step latest
@@ -208,7 +259,7 @@ for prompt in results["prompts"].get("base", {}):
     ),
     md(
         """
-## 10. Hugging Face hosting
+## 11. Hugging Face hosting
 
 Creates `lyle-mlengineer/chatterbox-sheng`, uploads the exported directory **plus** the
 raw T3 so the hosted copy can do its own A/B, and writes a model card.
@@ -267,9 +318,16 @@ timbre and the Swahili/English mixing.
 ## Use
 
 ```python
-from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+from chatterbox.mtl_tts import ChatterboxMultilingualTTS as TTS
 
-model = ChatterboxMultilingualTTS.from_local("chatterbox-sheng", "cuda", t3_model="t3_cfg.safetensors")
+# newer chatterbox-tts builds accept t3_model=:
+model = TTS.from_local("chatterbox-sheng", "cuda", t3_model="t3_cfg.safetensors")
+
+# 0.1.7 from PyPI does not - load the base model, then copy the fine-tuned T3 in:
+model = TTS.from_local("chatterbox-sheng", "cuda")
+from safetensors.torch import load_file
+model.t3.load_state_dict(load_file("chatterbox-sheng/t3_cfg.safetensors"), strict=True)
+
 model.prepare_conditionals("six-seconds-of-the-voice.wav", exaggeration=0.5)
 wav = model.generate("Sasa wewe, unajua vile mambo iko.", language_id="sw",
                      exaggeration=0.5, cfg_weight=0.5, temperature=0.8)
@@ -291,7 +349,7 @@ print("card uploaded")
     ),
     md(
         """
-## 11. Test UI right here (Gradio)
+## 12. Test UI right here (Gradio)
 
 Same UI as the hosted Space and the Modal app: a **Speak** tab and a **Compare**
 tab that renders one sentence with the raw model and the fine-tune side by side.
@@ -324,7 +382,7 @@ for key, (sr, audio) in engine.compare("Sasa wewe, unajua vile mambo iko.").item
     ),
     md(
         """
-## 12. Deploy on Modal (persistent, scale-to-zero)
+## 13. Deploy on Modal (persistent, scale-to-zero)
 
 Run this **from your laptop**, not Colab (Modal needs a browser login):
 
@@ -355,7 +413,7 @@ print("see the cell above")
     ),
     md(
         """
-## 13. If something breaks
+## 14. If something breaks
 
 | symptom | cause | fix |
 |---|---|---|
@@ -364,6 +422,9 @@ print("see the cell above")
 | loss flat at ~7 | LR too high or data unusable | `--learning-rate 2e-5`, check `data_report.md` |
 | sounds like the speaker but ignores new text | overfitting | stop earlier (`--steps 400`), or use `--step 400` for eval |
 | audio is noise | wrong `language_id` or empty reference clip | `language_id="sw"`, a clean 6–10 s reference |
+| `TypeError: from_local() got an unexpected keyword argument 't3_model'` | the installed `chatterbox-tts` predates the `t3_model=` argument (0.1.7 from PyPI) | already handled — the repo loads through `sheng_chatterbox.loader.load_multilingual()`, which falls back to loading the base model and swapping the T3 weights. Pull the latest repo and re-run |
+| looks frozen at step 0 | featurising the dataset (a minute or two) or downloading weights | the `featurising clips` bar is the tell; `sheng-chatterbox check` does this before training |
+| `check` fails on `train-step` | NaN loss, or weights not changing after a step | read `preflight/report.md`; try `--learning-rate 2e-5` |
 | `torch` broken after install | `pip install chatterbox-tts` replaced CUDA torch | `Runtime → Restart session`, then `sheng-chatterbox env` |
 | disk full on Drive | checkpoints kept | `--keep-last 2`, delete old `step_*` dirs |
 """

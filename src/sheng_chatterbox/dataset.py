@@ -28,6 +28,7 @@ from typing import Any
 
 from . import manifest as M
 from .paths import DATASET_ID, LANGUAGE_ID, SAMPLE_RATE, Paths
+from .progressbar import progress_iter
 
 _WS = re.compile(r"\s+")
 
@@ -167,7 +168,8 @@ def prepare(paths: Paths, cfg: PrepareConfig | None = None, *, log=print) -> dic
 
     clips: list[dict[str, Any]] = []
     dropped: list[str] = []
-    for i in range(len(ds)):
+    # 42 clips is a couple of minutes of resampling: show it, or it looks hung.
+    for i in progress_iter(range(len(ds)), desc="[data] 16 kHz wavs", total=len(ds), leave=True):
         row = ds[i]
         speaker = str(row.get("speaker") or "speaker")
         if cfg.speaker and speaker != cfg.speaker:

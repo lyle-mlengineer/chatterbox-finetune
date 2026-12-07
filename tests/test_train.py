@@ -53,13 +53,15 @@ def test_prerequisites_pass_when_everything_is_there(paths, monkeypatch):
 
 def test_tail_returns_only_complete_lines(tmp_path):
     log = tmp_path / "train.log"
-    log.write_text("a\nb\npartial", encoding="utf-8")
+    # bytes on purpose: text mode translates \n to \r\n on Windows, which would make
+    # the byte offset depend on the platform instead of on the parser
+    log.write_bytes(b"a\nb\npartial")
     lines, offset = T.tail(log)
     assert lines == ["a", "b"]
     assert offset == len(b"a\nb\n")
 
-    with log.open("a", encoding="utf-8") as f:
-        f.write(" line\n")
+    with log.open("ab") as f:
+        f.write(b" line\n")
     more, offset = T.tail(log, offset)
     assert more == ["partial line"]
 

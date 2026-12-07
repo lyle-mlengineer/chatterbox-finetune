@@ -6,8 +6,9 @@ Both variants live in the *same* model directory (``export`` writes it):
     <model_dir>/t3_cfg.safetensors          <- the fine-tuned T3 (Sheng)
     <model_dir>/ve.pt, s3gen.pt, ...        <- shared and frozen
 
-``ChatterboxMultilingualTTS.from_local(dir, device, t3_model=<file>)`` picks the
-T3 by file name, so switching voice is switching a file name. Only one T3 is
+``sheng_chatterbox.loader.load_multilingual(dir, device, <file>)`` picks the T3 by file
+name, so switching voice is switching a file name - and it works on wheels that predate
+the ``t3_model=`` argument. Only one T3 is
 kept in memory at a time: on a 16 GB T4 two 0.5B models plus the vocoder and the
 KV cache is where the process dies.
 
@@ -19,10 +20,17 @@ from __future__ import annotations
 
 import gc
 import os
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+# Work from a plain checkout too: `src/` is only on the path automatically once the
+# package is installed (`pip install -e .`), which Colab and Modal both do.
+_SRC = Path(__file__).resolve().parent.parent / "src"
+if _SRC.is_dir() and str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
 
 BASE_T3 = "t3_mtl23ls_v2.safetensors"
 FINETUNED_T3 = "t3_cfg.safetensors"
@@ -145,7 +153,21 @@ class TTSEngine:
     def status(self) -> str:
         have = ", ".join(v.key for v in self.variants) or "none"
         loaded = self.loaded or "nothing yet"
-        return f"device={self.device} | model_dir={self.model_dir} | variants={have} | in memory={loaded}"
+        try:
+            from sheng_chatterbox.loader import describe_support
+
+            cb = describe_support()
+            if not cb.get("importable"):
+                wheel = "chatterbox not installed (run `sheng-chatterbox env`)"
+            else:
+                swap = "yes" if cb.get("t3_model_kwarg") else "no - loader swaps weights"
+                wheel = f"chatterbox {cb.get('version')} (t3_model= {swap})"
+        except Exception:  # noqa: BLE001 - the UI must render even without the package
+            wheel = "chatterbox unknown"
+        return (
+            f"device={self.device} | model_dir={self.model_dir} | variants={have} | "
+            f"in memory={loaded} | {wheel}"
+        )
 
     # ---------------------------------------------------------------- model
     def _unload(self) -> None:
@@ -174,11 +196,9 @@ class TTSEngine:
             if self._loaded == variant.key and self._model is not None:
                 return self._model
             self._unload()
-            from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+            from sheng_chatterbox.loader import load_multilingual
 
-            model = ChatterboxMultilingualTTS.from_local(
-                str(self.model_dir), self.device, t3_model=variant.t3_file
-            )
+            model = load_multilingual(self.model_dir, self.device, variant.t3_file)
             model.t3.eval()
             self._model = model
             self._loaded = variant.key

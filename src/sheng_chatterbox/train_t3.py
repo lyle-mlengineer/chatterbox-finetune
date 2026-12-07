@@ -33,7 +33,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .t3data import FeaturizeConfig, Featurizer, SpeechCollator, T3Dataset, endless
+from .progressbar import step_bar
+from .t3data import FeaturizeConfig, Featurizer, SpeechCollator, T3Dataset, endless, warm_cache
 
 CKPT_NAME = "t3_cfg.safetensors"
 STATE_NAME = "training_state.json"
@@ -77,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", default="auto", help="auto | none | path to a step dir")
     p.add_argument("--dry-run", action="store_true", help="featurise + 1 forward/backward, then exit")
     p.add_argument("--device", default="cuda")
+    p.add_argument(
+        "--progress",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="progress bars: auto = only when stderr is a terminal (default)",
+    )
     return p
 
 
@@ -84,20 +91,38 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def _want_progress(args: argparse.Namespace) -> bool:
+    """Bars on unless told otherwise; with ``auto`` only on a real terminal."""
+    mode = getattr(args, "progress", "auto")
+    if mode == "off":
+        return False
+    if mode == "on":
+        return True
+    try:
+        return bool(sys.stderr.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _make_bar(args: argparse.Namespace, *, start: int):
+    """Step bar (loss, ETA). None when progress is off or tqdm is missing."""
+    return step_bar(args.steps, desc="[train] steps", initial=start, enabled_flag=_want_progress(args))
+
+
 # --------------------------------------------------------------------- model
 def load_model(args: argparse.Namespace):
     """Load the base Chatterbox model and return it with T3 trainable."""
     import torch
 
+    from .loader import load_english, load_multilingual
+
     variant = args.model_variant
     if variant == "mtl":
-        from chatterbox.mtl_tts import ChatterboxMultilingualTTS as TTS
-
-        model = TTS.from_local(args.pretrained_dir, args.device, t3_model=args.base_t3)
+        # The installed chatterbox-tts may or may not accept `t3_model=`; the loader
+        # handles both shapes (0.1.7 on PyPI hard-codes the base T3 file).
+        model = load_multilingual(args.pretrained_dir, args.device, args.base_t3, verbose=True)
     else:
-        from chatterbox.tts import ChatterboxTTS as TTS
-
-        model = TTS.from_local(args.pretrained_dir, args.device)
+        model = load_english(args.pretrained_dir, args.device, verbose=True)
 
     for module_name in ("ve", "s3gen"):
         module = getattr(model, module_name)
@@ -344,6 +369,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     train_loader, val_loader, train_ds = build_loaders(model, args)
     log(f"[train] {len(train_ds)} train clips, val={'yes' if val_loader else 'no'}")
 
+    # The first epoch is otherwise silent while every clip is featurised: do it now and
+    # say so. Cached, so this is instant on a resume.
+    if args.cache_dir and len(train_ds):
+        warm_cache(train_ds, enabled=_want_progress(args))
+
     params = [p for p in model.t3.parameters() if p.requires_grad]
     n_params = sum(p.numel() for p in params)
     log(f"[train] trainable params: {n_params / 1e6:.1f}M (T3 only)")
@@ -393,6 +423,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     optimizer.zero_grad(set_to_none=True)
     batches = endless(train_loader)
+    bar = _make_bar(args, start=step)
 
     for step in range(step, args.steps):
         lr = lr_at(step, base_lr=args.lr, warmup=args.warmup_steps, total=args.steps)
@@ -450,6 +481,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         running = {"loss": 0.0, "loss_text": 0.0, "loss_speech": 0.0}
         micro = 0
 
+        if bar is not None:
+            bar.update(1)
+            bar.set_postfix(
+                loss=f"{mean_loss:.4f}",
+                speech=f"{mean_speech:.4f}",
+                lr=f"{lr:.1e}",
+                refresh=False,
+            )
+
         if (step + 1) % args.log_interval == 0 or step == 0:
             elapsed = max(1e-6, time.time() - start_time)
             per_step = elapsed / max(1, step + 1 - steps_at_start)
@@ -479,6 +519,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
         if stop["flag"]:
             break
+
+    if bar is not None:
+        bar.close()
 
     final_step = step + 1
     if final_step > steps_at_start and (args.save_interval <= 0 or final_step % args.save_interval != 0):

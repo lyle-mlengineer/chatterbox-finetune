@@ -51,6 +51,9 @@ chatterbox-finetune/
 │   ├── dataset.py             HF dataset → 16 kHz WAVs → train/val manifests
 │   ├── t3data.py              featurisation: text tokens, speech tokens, speaker emb
 │   ├── train_t3.py            the fine-tune loop (resume, checkpoints, AMP)
+│   ├── loader.py              version-tolerant model loading (see §6.1 / troubleshooting)
+│   ├── preflight.py           `check`: generate + real optimizer steps before training
+│   ├── progressbar.py         progress bars in one place (SHENG_NO_PROGRESS=1 to silence)
 │   ├── infer.py               A/B eval + export of a loadable model dir
 │   ├── config.py              GPU profiles (t4 / l4 / a100 / cpu)
 │   ├── progress.py / cli.py   `sheng-chatterbox` command line
@@ -98,10 +101,10 @@ sheng-chatterbox data
 # 3. base model snapshot (ve.pt, s3gen.pt, t3_mtl23ls_v2.safetensors, tokenizer)
 sheng-chatterbox model
 
-# 4. one batch forward/backward - ALWAYS before spending an hour
-sheng-chatterbox train --profile t4 --allow-small-gpu --dry-run
+# 4. TEST THE MODEL FIRST - loads it, generates one sentence, runs real optimizer steps
+sheng-chatterbox check
 
-# 5. train (resumes automatically; --max-hours stops before Colab kills the session)
+# 5. train (it re-runs the check first unless --skip-check; --max-hours stops before Colab does)
 sheng-chatterbox train --profile t4 --allow-small-gpu --steps 600 --max-hours 2.5
 
 # 6. raw vs fine-tuned, same prompts, same reference clip
@@ -116,6 +119,10 @@ python -m app.ui --model-dir /content/drive/MyDrive/chatterbox-sheng/export/late
 
 `--profile t4 --allow-small-gpu` is the 16 GB path: fp16, batch 2 × grad-accum 4
 (effective batch 8, identical to L4/A100 — the same `--steps` means the same thing).
+
+`check` writes `artifacts/preflight/report.md` and, most usefully,
+`artifacts/preflight/baseline_raw.wav` — the **raw model saying one Sheng sentence before
+any training**. That file is the "before" half of every comparison you make later.
 
 **Got disconnected?** Re-run `sheng-chatterbox env` (cheap, it skips if installed) and
 then `sheng-chatterbox train ...` — it resumes from `latest/`, losing at most
@@ -375,7 +382,37 @@ There is no automatic metric that decides this for you. WER/CER via an ASR judge
 (Whisper or `msingiai/sauti-asr`) is a useful *sanity* number — it catches mangled words
 — but it cannot hear an accent, so it never replaces step 1–4.
 
-### 5.3 Interactive A/B
+### 5.3 Progress: what you should see
+
+Training is ~35–55 minutes; silence is not a feature. There are three layers of feedback:
+
+**1. The driver line** (printed by `sheng-chatterbox train`, every 10 s, works even when
+the trainer's own output is redirected to `train.log`):
+
+```
+[train] ████████░░░░░░░░░░░░░░░░ 214/600  36% · loss 1.9421 · 4.21 s/step · eta 27m 05s
+```
+
+**2. The live bar inside the trainer** (steps, loss, ETA; on when stderr is a terminal,
+`--progress on|off|auto` to force it):
+
+```
+[train] steps:  52%|███████████████░░░░░░░░░| 312/600 [21:47<20:06, 4.19s/step, loss=1.8412, speech=0.9021]
+```
+
+**3. The featurisation bar, before step 1** — the first epoch is where a fine-tune *looks*
+dead, because every clip has to pass through the S3 tokenizer and voice encoder first:
+
+```
+[train] featurising clips: 100%|████████████████████████| 38/38 [01:12<00:00, 1.90s/clip]
+[train] featurised 38/38 clips in 71.9s
+```
+
+Same for the data stage (`[data] 16 kHz wavs: 100%|…`). Bars are cached/precomputed, so a
+resume is instant there. In a log file or CI, set `SHENG_NO_PROGRESS=1` (or
+`SHENG_PROGRESS=1` to force them on when stdout is piped, e.g. some notebooks).
+
+### 5.4 Interactive A/B
 
 Every UI in this repo has a **Compare** tab: one sentence, both voices, one click.
 That is the demo you show people — the difference is obvious within two seconds.
@@ -418,18 +455,30 @@ The repo should end up with `t3_cfg.safetensors` (fine-tuned), `ve.pt`, `s3gen.p
 the tokenizer JSON, `t3_mtl23ls_v2.safetensors` (raw), `samples/*.wav` and a model card
 (cell 10 writes the card).
 
-Load it from anywhere:
+Load it from anywhere — **and note the version trap**:
 
 ```python
 from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 from huggingface_hub import snapshot_download
 
 d = snapshot_download("your-user/chatterbox-sheng")
+
+# chatterbox-tts builds that accept t3_model= (the new ones):
 model = ChatterboxMultilingualTTS.from_local(d, "cuda", t3_model="t3_cfg.safetensors")
+
+# 0.1.7 from PyPI does NOT have that argument - load the base model, then swap:
+model = ChatterboxMultilingualTTS.from_local(d, "cuda")
+from safetensors.torch import load_file
+model.t3.load_state_dict(load_file(f"{d}/t3_cfg.safetensors"), strict=True)
+
 model.prepare_conditionals("six-seconds-of-the-voice.wav", exaggeration=0.5)
 wav = model.generate("Sasa wewe, unajua vile mambo iko.", language_id="sw",
                      exaggeration=0.5, cfg_weight=0.5, temperature=0.8)
 ```
+
+Everything in this repo goes through `sheng_chatterbox.loader.load_multilingual()`, which
+asks the installed class whether it supports `t3_model=` and falls back to the swap above,
+so the pipeline works on both. If you write your own loading code, copy that pattern.
 
 ### 6.2 Publish the Space (a UI people can click)
 
@@ -565,6 +614,9 @@ Practical rules:
 |---|---|---|
 | `CUDA out of memory` | batch too big for 16 GB | `--profile t4 --allow-small-gpu`; stop the UI before training |
 | `profile 't4' needs --allow-small-gpu` | guard rail | add the flag |
+| `TypeError: from_local() got an unexpected keyword argument 't3_model'` | PyPI `chatterbox-tts` 0.1.7 has no `t3_model=`; later wheels do | already fixed: everything calls `sheng_chatterbox.loader.load_multilingual()` (loads the base model, then swaps the T3). Custom code: see §6.1 |
+| looks frozen at step 0 | featurising the dataset (1–2 min) or downloading weights | watch the `featurising clips` bar; `sheng-chatterbox check` does this before training starts |
+| `check` fails on `train-step` | gradient/optimizer problem: NaN loss or weights not changing | read `artifacts/preflight/report.md`; if loss is NaN use `--learning-rate 2e-5` |
 | `torch` broken after install | `pip install chatterbox-tts` replaced CUDA torch | `Runtime → Restart session`, then `sheng-chatterbox env` |
 | loss flat ≈ 7 | LR too high, or WAVs/transcripts unusable | `--learning-rate 2e-5`, read `data/data_report.md` |
 | loss drops then audio gets worse | overfitting | `eval --step <earlier>`, fewer steps, more data |

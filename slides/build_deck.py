@@ -14,6 +14,7 @@ Design notes
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -86,6 +87,31 @@ def style_run(run, *, size, color, bold=False, font=None, italic=False, spacing=
     return run
 
 
+_INLINE_RE = re.compile(r"(\*\*.+?\*\*|`[^`]+`)")
+
+
+def inline_runs(value: str, *, size: float, color: str, bold: bool = False, font: str | None = None,
+                spacing: float | None = None) -> list[tuple[str, dict]]:
+    """Split text into runs, rendering `code` in mono and **bold** in bold.
+
+    Slides have no markdown, so the backticks would otherwise print literally.
+    """
+    pieces: list[tuple[str, dict]] = []
+    for chunk in _INLINE_RE.split(str(value)):
+        if not chunk:
+            continue
+        if chunk.startswith("**") and chunk.endswith("**") and len(chunk) > 4:
+            pieces.append((chunk[2:-2], {"size": size, "color": color, "bold": True, "font": font,
+                                         "spacing": spacing}))
+        elif chunk.startswith("`") and chunk.endswith("`") and len(chunk) > 2:
+            pieces.append((chunk[1:-1], {"size": max(size - 0.7, 8), "color": color, "bold": bold,
+                                         "font": "Consolas", "spacing": spacing}))
+        else:
+            pieces.append((chunk, {"size": size, "color": color, "bold": bold, "font": font,
+                                   "spacing": spacing}))
+    return pieces
+
+
 def para(tf, first=False, *, space_before=0, space_after=0, line_spacing=1.0, align=PP_ALIGN.LEFT):
     p = tf.paragraphs[0] if first else tf.add_paragraph()
     p.space_before = Pt(space_before)
@@ -103,15 +129,15 @@ def text(slide, x, y, w, h, body, *, size=15, color=C.INK, bold=False, font=None
     p = para(tb.text_frame, True, line_spacing=line_spacing, align=align)
     for chunk in body if isinstance(body, list) else [(body, {})]:
         piece, extra = chunk if isinstance(chunk, tuple) else (chunk, {})
-        style_run(
-            p.add_run(),
+        for run_text, style in inline_runs(
+            piece,
             size=extra.get("size", size),
             color=extra.get("color", color),
             bold=extra.get("bold", bold),
             font=extra.get("font", font),
-            italic=extra.get("italic", italic),
             spacing=extra.get("spacing", spacing),
-        ).text = piece
+        ):
+            style_run(p.add_run(), italic=extra.get("italic", italic), **style).text = run_text
     return tb
 
 
@@ -125,11 +151,14 @@ def bullets(slide, x, y, w, h, items, *, size=15, gap=9, marker="—", marker_co
         p = para(tf, i == 0, space_after=gap, line_spacing=line_spacing)
         style_run(p.add_run(), size=size, color=marker_color, bold=True).text = f"{marker}  "
         if lead and bold_lead:
-            style_run(p.add_run(), size=size, color=color, bold=True).text = f"{lead}:"
+            for run_text, style in inline_runs(lead + ":", size=size, color=color, bold=True):
+                style_run(p.add_run(), **style).text = run_text
             if tail:
-                style_run(p.add_run(), size=size, color=color).text = tail
+                for run_text, style in inline_runs(tail, size=size, color=color):
+                    style_run(p.add_run(), **style).text = run_text
         else:
-            style_run(p.add_run(), size=size, color=color).text = item
+            for run_text, style in inline_runs(item, size=size, color=color):
+                style_run(p.add_run(), **style).text = run_text
     return tb
 
 
@@ -254,9 +283,8 @@ class Deck:
                     color = C.SLATE
                 bold = is_header or (bold_col0 and c == 0)
                 fs = size - 0.5 if is_header else size
-                runs = [(str(cell), {"bold": bold, "color": color})]
                 text(slide, cx + pad, cy + 0.09, widths[c] - 2 * pad, (row_height or 0.36) - 0.1,
-                     runs, size=fs, color=color, bold=bold, line_spacing=1.05)
+                     str(cell), size=fs, color=color, bold=bold, line_spacing=1.05)
                 cx += widths[c]
             if not row_heights:
                 # estimate height from the longest cell in the row

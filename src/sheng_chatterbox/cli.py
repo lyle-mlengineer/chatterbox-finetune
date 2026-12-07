@@ -33,6 +33,7 @@ from typing import Any, Callable
 from . import dataset as D
 from . import env as E
 from . import infer as I
+from . import preflight as P
 from . import train as T
 from .config import DEFAULT_RUN, PROFILES, SMALL_GPU, TrainConfig
 from .paths import (
@@ -104,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
     train_p.add_argument("--no-resume", action="store_true", help="start from step 0 (keeps old checkpoints)")
     train_p.add_argument("--dry-run", action="store_true", help="one batch forward/backward, then stop")
     train_p.add_argument("--device", default="cuda")
+    train_p.add_argument(
+        "--skip-check",
+        action="store_true",
+        help="do not run the pre-flight test of the model before training (it runs by default)",
+    )
 
     eval_p = add("eval", "synthesize the eval prompt set with checkpoint(s)")
     eval_p.add_argument("--step", default="latest", help="'latest', 'best' or a step number")
@@ -122,6 +128,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("doctor", help="diagnose GPU, Drive, deps, base model and data", parents=[common])
 
+    check_p = add("check", "pre-flight: load the model, generate, and run real training steps")
+    sub.add_parser("preflight", help="alias of `check`", parents=[common])
+    check_p.add_argument("--device", default="cuda")
+    check_p.add_argument("--steps", type=int, default=3, help="optimizer steps in the training test (default 3)")
+    check_p.add_argument("--profile", choices=sorted(PROFILES), help="profile whose hyperparameters to test")
+    check_p.add_argument("--allow-small-gpu", action="store_true")
+    check_p.add_argument("--no-generate", action="store_true", help="skip the audio smoke test")
+    check_p.add_argument("--quick", action="store_true", help="skip the slow/audible parts (~10 s)")
+    check_p.add_argument("--json", action="store_true", help="machine-readable result")
+
     all_p = add("all", "run every stage, skipping the finished ones")
     all_p.add_argument("--profile", choices=sorted(PROFILES))
     all_p.add_argument("--steps", type=int, default=DEFAULT_STEPS)
@@ -130,6 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     all_p.add_argument("--val-clips", type=int, default=4)
     all_p.add_argument("--resume", action="store_true", help="no-op: finished stages are always skipped")
     all_p.add_argument("--force", action="store_true", help="redo setup/data/model even if marked done")
+    all_p.add_argument("--skip-check", action="store_true", help="skip the pre-flight test before training")
     all_p.add_argument("--skip-eval", action="store_true")
     all_p.add_argument("--skip-export", action="store_true")
     all_p.add_argument("--ab", action="store_true", help="eval also renders the base model")
@@ -250,6 +267,18 @@ def cmd_train(paths: Paths, args: argparse.Namespace) -> int:
     progress = Progress(paths)
     cfg = _make_config(args, paths)
 
+    if not getattr(args, "dry_run", False) and not getattr(args, "skip_check", False):
+        log("[train] pre-flight test of the model (--skip-check to bypass)")
+        check = P.run(
+            paths, cfg, device=args.device, steps=2,
+            generate=not getattr(args, "skip_generate", False),
+            log=log, progress=sys.stdout.isatty(),
+        )
+        if not check["ok"]:
+            log("[train] pre-flight failed - refusing to start a long run. Fix the lines above.")
+            return 1
+        log("")
+
     if args.fresh:
         _archive_run(paths, cfg.run)
     summary = T.run_training(
@@ -354,6 +383,32 @@ def cmd_status(paths: Paths, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check(paths: Paths, args: argparse.Namespace) -> int:
+    """Pre-flight: the model must speak and train before we spend an hour on it."""
+    progress = Progress(paths)
+    profile, _warning = pick_profile(
+        override=getattr(args, "profile", None), allow_small_gpu=getattr(args, "allow_small_gpu", False)
+    )
+    cfg = TrainConfig.from_profile(profile, run=args.run)
+    result = P.run(
+        paths,
+        cfg,
+        device=getattr(args, "device", "cuda"),
+        steps=max(1, int(getattr(args, "steps", 3))),
+        generate=not getattr(args, "no_generate", False),
+        quick=getattr(args, "quick", False),
+        log=log,
+        progress=sys.stdout.isatty(),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    if result["ok"]:
+        progress.event("check", "done", note=f"{len(result['checks'])} checks, baseline={bool(result['baseline'])}")
+    else:
+        progress.event("check", "failed", note="see artifacts/preflight/report.md")
+    return 0 if result["ok"] else 1
+
+
 def cmd_doctor(paths: Paths, args: argparse.Namespace) -> int:
     rows = E.doctor(paths)
     log(f"{MODEL_REPO_ID} T3 on {DATASET_ID} | {time.strftime('%Y-%m-%d %H:%M:%S')}")
@@ -421,6 +476,8 @@ def cmd_all(paths: Paths, args: argparse.Namespace) -> int:
     run_stage("setup", lambda: cmd_env(paths, _env_args(args)))
     run_stage("data", lambda: cmd_data(paths, _data_args(args)))
     run_stage("model", lambda: cmd_model(paths, _model_args(args)))
+    if not getattr(args, "skip_check", False):
+        run_stage("check", lambda: cmd_check(paths, _check_args(args)))
     run_stage("train", lambda: cmd_train(paths, _train_args(args)))
     if not args.skip_eval:
         run_stage("eval", lambda: cmd_eval(paths, _eval_args(args)))
@@ -448,6 +505,13 @@ def _model_args(args: argparse.Namespace) -> argparse.Namespace:
     return argparse.Namespace(run=args.run, force=False)
 
 
+def _check_args(args: argparse.Namespace) -> argparse.Namespace:
+    return argparse.Namespace(
+        run=args.run, device="cuda", steps=3, profile=args.profile,
+        allow_small_gpu=args.allow_small_gpu, no_generate=False, quick=False, json=False,
+    )
+
+
 def _train_args(args: argparse.Namespace) -> argparse.Namespace:
     return argparse.Namespace(
         run=args.run,
@@ -464,6 +528,8 @@ def _train_args(args: argparse.Namespace) -> argparse.Namespace:
         no_resume=False,
         dry_run=args.dry_run,
         device="cuda",
+        skip_check=True,          # `all` already ran it, and its own checks are cached
+        skip_generate=False,
     )
 
 
@@ -476,6 +542,8 @@ def _export_args(args: argparse.Namespace) -> argparse.Namespace:
 
 
 COMMANDS: dict[str, Callable[[Paths, argparse.Namespace], int]] = {
+    "check": cmd_check,
+    "preflight": cmd_check,
     "env": cmd_env,
     "data": cmd_data,
     "model": cmd_model,

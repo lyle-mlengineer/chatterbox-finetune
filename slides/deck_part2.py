@@ -183,15 +183,17 @@ def build_part2(d) -> None:
         ("sheng-chatterbox data                    # 42 clips -> 16 kHz wavs -> manifests", "cmd"),
         ("sheng-chatterbox model                   # base snapshot (ve, s3gen, t3, tokenizer)", "cmd"),
         ("sheng-chatterbox train --profile t4 --allow-small-gpu --dry-run    # 1 batch, check VRAM", "cmd"),
+        ("sheng-chatterbox check                   # TEST: generate + 3 real optimizer steps", "cmd"),
         ("sheng-chatterbox train --profile t4 --allow-small-gpu --steps 600 --max-hours 2.5", "cmd"),
         ("sheng-chatterbox eval --ab               # same 5 prompts, raw vs fine-tuned", "cmd"),
         ("sheng-chatterbox export                  # loadable model dir + zip + samples", "cmd"),
         ("python -m app.ui --model-dir <export dir> --share    # talk to it", "cmd"),
     ], size=12, title="colab · python 3.10+ · one GPU")
-    bullets(s, M, 5.05, CW, 1.9, [
-        "`--dry-run` before every real run: it featurises one batch and prints tensor shapes and peak VRAM.",
-        "Disconnected? Re-run `env` then `train` — it resumes from `latest/`, losing at most 100 steps.",
-        "`--max-hours` stops cleanly just before Colab kills the session; the signal handler checkpoints first.",
+    bullets(s, M, 5.25, CW, 1.9, [
+        "`check` first: it generates one sentence with the **raw** model (your “before” audio) and runs real "
+        "optimizer steps — so a broken setup never costs an hour.",
+        "Then `--dry-run`, which featurises one batch and prints tensor shapes and peak VRAM.",
+        "Disconnected? Re-run `env` then `train`: it resumes from `latest/`, losing at most 100 steps.",
     ], size=12.5, gap=8)
 
     s = d.new()
@@ -313,12 +315,14 @@ def build_part2(d) -> None:
         ("samples/", "the A/B renders, shipped with the weights", "small"),
         ("README.md + load snippet", "so the next person needs no explanation", "small"),
     ], size=12.5, row_h=0.6, colors=[C.INK, C.SLATE, C.SLATE])
-    d.code(s, M, 4.45, CW, [
-        ("from chatterbox.mtl_tts import ChatterboxMultilingualTTS", "plain"),
-        ("m = ChatterboxMultilingualTTS.from_local(dir, \"cuda\", t3_model=\"t3_cfg.safetensors\")", "plain"),
+    d.code(s, M, 4.35, CW, [
+        ("from chatterbox.mtl_tts import ChatterboxMultilingualTTS as TTS", "plain"),
+        ("m = TTS.from_local(dir, \"cuda\", t3_model=\"t3_cfg.safetensors\")   # newer wheels", "plain"),
+        ("# older wheels (0.1.7) have no t3_model= -> load, then swap the weights:", "comment"),
+        ("m = TTS.from_local(dir, \"cuda\"); m.t3.load_state_dict(load_file(...))", "plain"),
         ("m.prepare_conditionals(\"voice.wav\", exaggeration=0.5)", "plain"),
         ("wav = m.generate(text, language_id=\"sw\", cfg_weight=0.5, temperature=0.8)", "plain"),
-    ], size=11.5, title="how anyone loads the result")
+    ], size=10.5, title="how anyone loads the result (version-safe)")
 
     s = d.new()
     d.chrome(s, "07 · Ship it", "Hugging Face: one model repo, one Space")

@@ -64,12 +64,15 @@ def create_app(model_dir: str | os.PathLike[str] | None = None, device: str | No
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        from sheng_chatterbox.loader import describe_support
+
         return {
             "status": "ok",
             "model_dir": str(engine.model_dir),
             "device": engine.device,
             "variants": {v.key: v.t3_file for v in engine.variants},
             "loaded": engine.loaded,
+            "chatterbox": describe_support(),
         }
 
     @app.get("/voices")

@@ -31,9 +31,59 @@ from .paths import Paths, latest_checkpoint
 
 STEP_RE = re.compile(r"step=(\d+)\s+loss=([0-9.]+)")
 VAL_RE = re.compile(r"val step=(\d+)\s+val_loss=([0-9.]+)")
+SPEED_RE = re.compile(r"sec/step=([0-9.]+)")
 
 HEARTBEAT_SEC = 30.0
 POLL_SEC = 1.0
+PROGRESS_SEC = 10.0     # how often the driver prints its own progress line
+
+_BAR_CACHE: tuple[str, str] | None = None
+
+
+def bar_glyphs() -> tuple[str, str]:
+    """Block glyphs when the console can encode them, ASCII otherwise (legacy cmd, pipes)."""
+    global _BAR_CACHE
+    if _BAR_CACHE is None:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        try:
+            "█░".encode(encoding)
+            _BAR_CACHE = ("█", "░")
+        except (UnicodeEncodeError, LookupError):
+            _BAR_CACHE = ("#", ".")
+    return _BAR_CACHE
+
+
+def fmt_duration(seconds: float | None) -> str:
+    """Human ETA: '45s', '7m 30s', '1h 04m'."""
+    if seconds is None or seconds != seconds or seconds < 0:  # NaN-safe
+        return "?"
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60:02d}s"
+    return f"{seconds // 3600}h {seconds % 3600 // 60:02d}m"
+
+
+def format_progress(step: int, total: int, *, loss: float | None = None,
+                    sec_per_step: float | None = None, width: int = 24) -> str:
+    """One line the driver can print even when the trainer's bars are in a log file.
+
+    ``[train] ████████░░░░░░░░░░░░░░░░ 320/600  53% · loss 1.8234 · 4.21 s/step · eta 19m 37s``
+    """
+    total = max(1, int(total))
+    step = max(0, min(int(step), total))
+    fraction = step / total
+    filled = int(round(fraction * width))
+    full, empty = bar_glyphs()
+    bar = full * filled + empty * (width - filled)
+    parts = [f"[train] {bar} {step}/{total} {fraction * 100:3.0f}%"]
+    if loss is not None:
+        parts.append(f"loss {loss:.4f}")
+    if sec_per_step and sec_per_step > 0:
+        parts.append(f"{sec_per_step:.2f} s/step")
+        parts.append(f"eta {fmt_duration((total - step) * sec_per_step)}")
+    return " · ".join(parts)
 
 
 class MissingPrerequisites(RuntimeError):
@@ -140,11 +190,15 @@ def run_training(
 
     offset = 0
     last_beat = 0.0
+    last_progress = 0.0
+    shown_step = -1
     step = 0
     last_loss: float | None = None
     last_val: float | None = None
+    sec_per_step: float | None = None
     stop_sent = False
     stop_at: float | None = None
+    log(format_progress(0, cfg.steps) + "  (starting: loading the model)")
 
     try:
         while True:
@@ -156,11 +210,21 @@ def run_training(
                 m = STEP_RE.search(line)
                 if m:
                     step, last_loss = int(m.group(1)), float(m.group(2))
+                ms = SPEED_RE.search(line)
+                if ms:
+                    try:
+                        sec_per_step = float(ms.group(1))
+                    except ValueError:
+                        pass
                 mv = VAL_RE.search(line)
                 if mv:
                     last_val = float(mv.group(2))
 
             now = time.time()
+            if step > shown_step and (now - last_progress >= PROGRESS_SEC or step >= cfg.steps):
+                last_progress, shown_step = now, step
+                rate = sec_per_step or ((now - started) / step if step else None)
+                log(format_progress(step, cfg.steps, loss=last_loss, sec_per_step=rate))
             if progress is not None and now - last_beat >= HEARTBEAT_SEC:
                 last_beat = now
                 progress.heartbeat(
@@ -198,6 +262,8 @@ def run_training(
 
     returncode = proc.wait()
     summary = _final_summary(paths, cfg, returncode, step, last_loss, last_val, started, dry_run)
+    final_rate = sec_per_step or ((time.time() - started) / summary["step"] if summary["step"] else None)
+    log(format_progress(summary["step"], cfg.steps, loss=summary["loss"], sec_per_step=final_rate))
 
     if progress is not None:
         if summary["status"] == "done":

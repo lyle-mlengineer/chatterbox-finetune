@@ -69,23 +69,18 @@ def require_mtl() -> None:
 
 def load_finetuned(paths: Paths, ckpt: Path, device: str = "cuda"):
     """Load ``ve``/``s3gen``/tokenizer from the base dir + T3 from the checkpoint."""
-    from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+    from .loader import load_multilingual, load_t3_weights
 
-    model = ChatterboxMultilingualTTS.from_local(
-        str(paths.pretrained_dir), device, t3_model=MTL_T3_MODEL
-    )
-    from safetensors.torch import load_file
-
-    state = load_file(str(Path(ckpt) / CKPT_NAME))
-    model.t3.load_state_dict(state, strict=True)
+    model = load_multilingual(paths.pretrained_dir, device, MTL_T3_MODEL)
+    load_t3_weights(model, Path(ckpt) / CKPT_NAME, verbose=False)
     model.t3.to(device).eval()
     return model
 
 
 def load_base(paths: Paths, device: str = "cuda"):
-    from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+    from .loader import load_multilingual
 
-    return ChatterboxMultilingualTTS.from_local(str(paths.pretrained_dir), device, t3_model=MTL_T3_MODEL)
+    return load_multilingual(paths.pretrained_dir, device, MTL_T3_MODEL)
 
 
 def reference_clip(paths: Paths) -> Path:
@@ -274,7 +269,7 @@ def export(
         "base_model": "ResembleAI/chatterbox",
         "t3_file": CKPT_NAME,
         "language_ids": ["sw", "en"],
-        "load": "ChatterboxMultilingualTTS.from_local(dir, device, t3_model='t3_cfg.safetensors')",
+        "load": "load_chatterbox_sheng.py (handles wheels with and without t3_model=)",
     }
     (target / "export.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     log(f"[export] wrote {target}")
@@ -298,12 +293,21 @@ vocoder are the originals, so audio quality is unchanged.
 ```python
 from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 
+# chatterbox-tts >= the release that added t3_model=:
 model = ChatterboxMultilingualTTS.from_local(
     "path/to/this/dir", device="cuda", t3_model="t3_cfg.safetensors"
 )
+
+# on older wheels (e.g. 0.1.7 from PyPI, where from_local takes only (dir, device)):
+model = ChatterboxMultilingualTTS.from_local("path/to/this/dir", "cuda")
+from safetensors.torch import load_file
+model.t3.load_state_dict(load_file("path/to/this/dir/t3_cfg.safetensors"), strict=True)
+
 model.prepare_conditionals("some_sheng_clip.wav")   # ~6 s of the target voice
 wav = model.generate("Sasa wewe, unajua vile mambo iko.", language_id="sw")
 ```
+
+`load_chatterbox_sheng.py` in this folder does the version check for you.
 
 ## Files
 
@@ -316,8 +320,9 @@ wav = model.generate("Sasa wewe, unajua vile mambo iko.", language_id="sw")
 | `conds.pt` | built-in voice conditioning (optional) |
 | `samples/` | A/B renders from `sheng-chatterbox eval --ab` |
 
-The base model's `t3_mtl23ls_v2.safetensors` is deliberately **not** included:
-`from_local(..., t3_model="t3_cfg.safetensors")` loads only the file you name.
+The base model's `t3_mtl23ls_v2.safetensors` is deliberately **not** included, so the
+loaded T3 is always this fine-tune. If your chatterbox build has no `t3_model=` argument,
+load the base directory and swap the weights as shown above - same result.
 
 ## Notes
 
@@ -328,17 +333,42 @@ The base model's `t3_mtl23ls_v2.safetensors` is deliberately **not** included:
 
 
 def _export_snippet() -> str:
-    return '''"""Minimal load + generate for the exported Sheng checkpoint."""
+    return '''"""Minimal load + generate for the exported Sheng checkpoint.
+
+Works on every chatterbox-tts release. `from_local` gained a `t3_model=` argument in
+later versions; 0.1.7 (PyPI) only accepts (ckpt_dir, device) and always loads the base
+T3, so we fall back to copying the fine-tuned weights in afterwards.
+
+    python load_chatterbox_sheng.py <dir> "Sasa wewe, unajua vile mambo iko." voice.wav out.wav
+"""
 import sys
+from pathlib import Path
+
 from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 
+T3_FILE = "t3_cfg.safetensors"
+
+
+def load(out_dir: str, device: str = "cuda"):
+    try:
+        return ChatterboxMultilingualTTS.from_local(out_dir, device, t3_model=T3_FILE)
+    except TypeError:  # older wheel: no t3_model= argument
+        model = ChatterboxMultilingualTTS.from_local(out_dir, device)
+        from safetensors.torch import load_file
+
+        model.t3.load_state_dict(load_file(str(Path(out_dir) / T3_FILE)), strict=True)
+        model.t3.to(device).eval()
+        return model
+
+
 def main(out_dir: str, text: str, prompt_wav: str, out_wav: str = "out.wav") -> None:
-    model = ChatterboxMultilingualTTS.from_local(out_dir, "cuda", t3_model="t3_cfg.safetensors")
+    model = load(out_dir)
     model.prepare_conditionals(prompt_wav, exaggeration=0.5)
     wav = model.generate(text, language_id="sw", exaggeration=0.5, cfg_weight=0.5, temperature=0.8)
     import torchaudio
     torchaudio.save(out_wav, wav.cpu(), model.sr)
     print(f"wrote {out_wav}")
+
 
 if __name__ == "__main__":
     main(*sys.argv[1:])

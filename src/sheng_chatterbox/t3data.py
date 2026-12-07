@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import manifest as M
+from .progressbar import progress_iter
 
 # S3 tokenizer input rate (chatterbox.models.s3tokenizer.S3_SR).
 S3_SR = 16_000
@@ -276,9 +278,54 @@ class SpeechCollator:
         }
 
 
+def warm_cache(dataset, *, desc: str = "[train] featurising clips", enabled: bool = True) -> tuple[int, int]:
+    """Featurise the whole dataset once, behind a progress bar. Returns (hits, total).
+
+    The first epoch is where a fine-tune looks frozen: every clip has to go through the
+    S3 tokenizer and the voice encoder before a single step can run (a minute or two for
+    a 40-clip dataset, longer with more data). Doing that up front, with a visible bar, is
+    the difference between "is it dead?" and "it is working".
+    """
+    total = len(dataset)
+    bar = progress_iter(range(total), desc=desc, total=total, leave=True, enabled_flag=enabled)
+
+    started = time.time()
+    failures = 0
+    for i in bar:
+        if dataset[i] is None:
+            failures += 1
+        if enabled and hasattr(bar, "set_postfix"):
+            bar.set_postfix(failed=failures, refresh=False)
+    seconds = time.time() - started
+    if enabled and hasattr(bar, "close"):
+        bar.close()
+    print(
+        f"[train] featurised {total - failures}/{total} clips in {seconds:.1f}s"
+        + (f" ({failures} unusable - see the manifest report)" if failures else ""),
+        flush=True,
+    )
+    return total - failures, total
+
+
 def endless(loader):
-    """Cycle a DataLoader forever, so the loop is step-based, not epoch-based."""
+    """Cycle a DataLoader forever, so the loop is step-based, not epoch-based.
+
+    A DataLoader re-iterates itself, so that path allocates nothing. A plain iterator
+    (a list_iterator, a generator over a test fixture) can only be walked once, so the
+    first pass is remembered and replayed. An empty loader raises instead of spinning:
+    a silent infinite loop with no batches is the worst possible failure mode.
+    """
+    replay: list | None = [] if iter(loader) is loader else None
     while True:
+        produced = 0
         for batch in loader:
-            if batch:
-                yield batch
+            if not batch:
+                continue
+            produced += 1
+            if replay is not None:
+                replay.append(batch)
+            yield batch
+        if produced == 0:
+            raise StopIteration("endless(): the loader produced no usable batches")
+        if replay:
+            loader = replay

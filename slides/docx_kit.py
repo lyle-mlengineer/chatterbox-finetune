@@ -7,6 +7,8 @@ page numbers and a TOC field all live here.
 
 from __future__ import annotations
 
+import re
+
 from docx import Document
 from docx.enum.section import WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT
@@ -42,6 +44,40 @@ def _border(paragraph, *, bottom=None, top=None, left=None, size=6, color=None) 
         el.set(qn("w:color"), color or C.LINE)
         borders.append(el)
     pPr.append(borders)
+
+
+_INLINE_RE = re.compile(r"(\*\*.+?\*\*|`[^`]+`)")
+
+
+def add_markup(paragraph, value: str, *, size: float, color: str, bold: bool = False,
+               italic: bool = False) -> None:
+    """Write `value` into a docx paragraph, rendering `code` in mono and **bold** in bold.
+
+    Word has no markdown, so without this the backticks in the content would print
+    literally. Code runs keep the surrounding colour and shrink slightly.
+    """
+    for chunk in _INLINE_RE.split(str(value)):
+        if not chunk:
+            continue
+        if chunk.startswith("**") and chunk.endswith("**") and len(chunk) > 4:
+            run = paragraph.add_run(chunk[2:-2])
+            run.font.size = Pt(size)
+            run.font.bold = True
+            run.font.name = BODY_FONT
+            run.font.color.rgb = RGBColor.from_string(color)
+        elif chunk.startswith("`") and chunk.endswith("`") and len(chunk) > 2:
+            run = paragraph.add_run(chunk[1:-1])
+            run.font.size = Pt(max(size - 0.6, 7.5))
+            run.font.bold = bold
+            run.font.name = MONO_FONT
+            run.font.color.rgb = RGBColor.from_string("1F2A37")
+        else:
+            run = paragraph.add_run(chunk)
+            run.font.size = Pt(size)
+            run.font.bold = bold
+            run.font.italic = italic
+            run.font.name = BODY_FONT
+            run.font.color.rgb = RGBColor.from_string(color)
 
 
 def _field(paragraph, instr: str, placeholder: str = "") -> None:
@@ -166,10 +202,7 @@ class Handbook:
         para = self.doc.add_paragraph()
         para.paragraph_format.space_after = Pt(space_after)
         para.alignment = align
-        run = para.add_run(text_value)
-        run.font.italic = italic
-        run.font.size = Pt(size)
-        run.font.color.rgb = RGBColor.from_string(color)
+        add_markup(para, text_value, size=size, color=color, italic=italic)
 
     def lead(self, text_value: str) -> None:
         """Opening paragraph of a chapter: bigger, grey, spaced."""
@@ -182,11 +215,10 @@ class Handbook:
             para.paragraph_format.line_spacing = 1.18
             if ":" in item:
                 lead, tail = item.split(":", 1)
-                run = para.add_run(f"{lead}:")
-                run.bold = True
-                para.add_run(tail)
+                add_markup(para, f"{lead}:", size=10.5, color=C.INK, bold=True)
+                add_markup(para, tail, size=10.5, color=C.INK)
             else:
-                para.add_run(item)
+                add_markup(para, item, size=10.5, color=C.INK)
 
     def numbers(self, items: list[str]) -> None:
         self.bullets(items, style="List Number")
@@ -228,8 +260,7 @@ class Handbook:
         run.font.color.rgb = RGBColor.from_string(color)
         para2 = cell.add_paragraph()
         para2.paragraph_format.space_after = Pt(4)
-        run2 = para2.add_run(body)
-        run2.font.size = Pt(10)
+        add_markup(para2, body, size=10, color=C.INK)
         self.doc.add_paragraph().paragraph_format.space_after = Pt(2)
 
     def table(self, headers: list[str], rows: list[list[str]], *, widths: list[float] | None = None,
@@ -254,10 +285,7 @@ class Handbook:
                 cells[i].text = ""
                 para = cells[i].paragraphs[0]
                 para.paragraph_format.space_after = Pt(2)
-                run = para.add_run(str(value))
-                run.font.size = Pt(size)
-                run.font.bold = i == 0
-                run.font.color.rgb = RGBColor.from_string(C.INK)
+                add_markup(para, str(value), size=size, color=C.INK, bold=i == 0)
         if widths:
             for row in tbl.rows:
                 for i, width in enumerate(widths):

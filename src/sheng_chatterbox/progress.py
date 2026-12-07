@@ -33,6 +33,7 @@ STAGES: dict[str, tuple[str, str]] = {
     "setup": ("Environment (torch + chatterbox-tts) ready", "sheng-chatterbox env"),
     "data": ("Dataset downloaded, 16 kHz WAVs + manifests built", "sheng-chatterbox data"),
     "model": ("ResembleAI/chatterbox snapshot downloaded", "sheng-chatterbox model"),
+    "check": ("Pre-flight: model loads, generates and trains", "sheng-chatterbox check"),
     "train": ("T3 fine-tuning (Sheng)", "sheng-chatterbox train"),
     "eval": ("Checkpoint evaluation / A-B listening", "sheng-chatterbox eval"),
     "export": ("Package final T3 + samples", "sheng-chatterbox export"),

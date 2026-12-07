@@ -35,12 +35,12 @@ def test_unknown_stage_rejected(paths):
 
 
 def test_stage_names_are_the_cli_stages():
-    assert list(STAGES) == ["setup", "data", "model", "train", "eval", "export"]
+    assert list(STAGES) == ["setup", "data", "model", "check", "train", "eval", "export"]
 
 
 def test_running_status_and_current_stage(paths):
     p = Progress(paths)
-    for stage in ("setup", "data", "model"):
+    for stage in ("setup", "data", "model", "check"):
         p.event(stage, "done", note="x")
     p.event("train", "running", note="profile=l4")
     state = p.load()
@@ -64,6 +64,9 @@ def test_next_step_walks_the_stages(paths):
 
 def test_partial_training_is_resumed_not_restarted(paths):
     p = Progress(paths)
+    # the real situation after a Colab disconnect: the earlier stages are done
+    for stage in ("setup", "data", "model", "check"):
+        p.event(stage, "done", note="x")
     p.event("train", "partial", note="stopped at step 300/600")
     assert "--resume" in p.next_step()
 

@@ -204,6 +204,7 @@ def test_dataset_skips_missing_audio(tmp_path):
 
     path = tmp_path / "manifests" / "train.jsonl"
     good = tmp_path / "manifests" / "a.wav"
+    good.parent.mkdir(parents=True, exist_ok=True)
     good.write_bytes(b"x")
     M.write_manifest(
         path,

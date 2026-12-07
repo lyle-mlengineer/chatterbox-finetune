@@ -429,11 +429,66 @@ def recipe(h: Handbook) -> None:
         "what generation consumes, so there is no gap between training and inference behaviour."
     )
 
-    h.h2("Stage 5 · Train")
+    h.h2("Stage 5 · Test the model before you train it")
+    h.p(
+        "Training is the expensive part, so the expensive part is not where you should discover that "
+        "something is wrong. `check` loads the real weights and runs them, once, in about a minute:"
+    )
+    h.table(["Check", "What it proves"], [
+        ["gpu", "CUDA is present, and whether this card needs fp16 rather than bf16"],
+        ["chatterbox", "the wheel imports, and whether it needs the T3 weight swap"],
+        ["weights", "ve.pt, s3gen.pt, the tokenizer and the base T3 are all on disk"],
+        ["data", "the manifests parse and the first clip decodes as 16 kHz audio"],
+        ["features", "one clip really becomes the five tensors T3 trains on"],
+        ["generate", "the RAW model speaks one Sheng sentence -> preflight/baseline_raw.wav"],
+        ["train-step", "three real optimizer steps: loss finite, gradients flow, weights change"],
+    ], widths=[3.2, 13.0])
+    h.code([
+        "sheng-chatterbox check                 # full pre-flight (~1 min on a T4)",
+        "sheng-chatterbox check --quick         # skip the audio parts (~10 s)",
+        "sheng-chatterbox preflight --json      # same thing, machine-readable",
+    ], caption="Terminal")
+    h.p(
+        "Two of these checks matter more than the rest. **generate** writes the raw model's rendering of "
+        "a Sheng sentence to `artifacts/preflight/baseline_raw.wav`: that is the “before” of every A/B in "
+        "chapter 6, so you hear the starting point while it is still the starting point. **train-step** runs "
+        "three optimizer steps and asserts that the weights actually changed — the entire training path, "
+        "minus the hour. If a parameter were silently frozen, or the loss were NaN, you would find out here "
+        "and not at step 400."
+    )
+    h.callout(
+        "Training now checks itself",
+        "`sheng-chatterbox train` runs the pre-flight first and refuses to start a long run if it fails "
+        "(`--skip-check` bypasses it, `all` runs it as its own stage). The verdict is also recorded in "
+        "progress.md: a stage called `check` sits between `model` and `train`.",
+    )
+
+    h.h2("Stage 6 · Train")
     h.code([
         "sheng-chatterbox train --profile t4 --allow-small-gpu --dry-run",
         "sheng-chatterbox train --profile t4 --allow-small-gpu --steps 600 --max-hours 2.5",
     ], caption="Terminal: always dry-run first")
+
+    h.h3("Progress: what you should see")
+    h.p("Three layers of feedback, because a 50-minute silence is indistinguishable from a crash:")
+    h.code([
+        "# 1. before step 1 - the featurisation pass (otherwise the first epoch looks frozen)",
+        "[train] featurising clips: 100%|##########################| 38/38 [01:12<00:00, 1.90s/clip]",
+        "[train] featurised 38/38 clips in 71.9s",
+        "",
+        "# 2. the driver's own line, every 10 s (survives the trainer's output going to a log file)",
+        "[train] ##############.......... 320/600  53% - loss 1.8234 - 4.21 s/step - eta 19m 39s",
+        "",
+        "# 3. the trainer's step bar, with loss and ETA",
+        "[train] steps:  52%|#############.........| 312/600 [21:47<20:06, 4.19s/step, loss=1.8412]",
+    ], caption="Three layers, same numbers")
+    h.bullets([
+        "The driver line is what you watch: it keeps reporting even when the trainer writes to "
+        "`artifacts/logs/<run>/train.log` and only the file gets the details.",
+        "`--progress on|off|auto` controls the trainer's own bar; `SHENG_NO_PROGRESS=1` silences every "
+        "bar (log files, CI), `SHENG_PROGRESS=1` forces them on in a notebook that pipes its stdout.",
+        "The featurisation bar is cached: a second run, or a resume after a disconnect, is instant there.",
+    ])
     h.table(["Knob", "T4 value", "Why"], [list(row) for row in C.HYPERPARAMS], widths=[3.6, 5.4, 7.2])
     h.p(
         "The dry run featurises one batch and runs one forward/backward pass, printing tensor shapes and "
@@ -448,7 +503,7 @@ def recipe(h: Handbook) -> None:
         "writes a checkpoint before exiting.",
     )
 
-    h.h2("Stage 6 · The Msingi-style playbook")
+    h.h2("Stage 7 · The Msingi-style playbook")
     h.numbers([
         "Swahili is the matrix, English is embedded. Not translation: code-switching is how people speak, "
         "and Sheng is the hardest useful version of that test.",
@@ -528,11 +583,23 @@ def shipping(h: Handbook) -> None:
     h.code([
         "sheng-chatterbox export --step latest",
         "",
-        "from chatterbox.mtl_tts import ChatterboxMultilingualTTS",
-        "m = ChatterboxMultilingualTTS.from_local(dir, \"cuda\", t3_model=\"t3_cfg.safetensors\")",
+        "from chatterbox.mtl_tts import ChatterboxMultilingualTTS as TTS",
+        "m = TTS.from_local(dir, \"cuda\", t3_model=\"t3_cfg.safetensors\")   # newer wheels",
+        "# 0.1.7 from PyPI has no t3_model= -> load the base model, then swap the weights:",
+        "m = TTS.from_local(dir, \"cuda\")",
+        "m.t3.load_state_dict(load_file(dir + \"/t3_cfg.safetensors\"), strict=True)",
         "m.prepare_conditionals(\"voice.wav\", exaggeration=0.5)",
         "wav = m.generate(text, language_id=\"sw\", cfg_weight=0.5, temperature=0.8)",
-    ], caption="Export, then load it anywhere")
+    ], caption="Export, then load it anywhere (both wheel generations)")
+    h.callout(
+        "The version trap, and why the loader exists",
+        "from_local() gained a t3_model= argument partway through Chatterbox's life. PyPI's 0.1.7 "
+        "does not have it and always loads t3_mtl23ls_v2.safetensors, so calling it with t3_model= "
+        "raises TypeError. sheng_chatterbox/loader.py inspects the installed signature, passes the "
+        "argument when it exists, and otherwise loads the base model and copies the fine-tuned T3 "
+        "weights in afterwards - fixing a wrapped state dict and a mismatched vocabulary size on the way.",
+        color=C.AMBER, fill="FDF6E9",
+    )
 
     h.h2("Hugging Face: the model repo")
     h.code([

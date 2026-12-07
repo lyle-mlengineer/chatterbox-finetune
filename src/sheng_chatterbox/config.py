@@ -84,8 +84,9 @@ class TrainConfig:
             raise ValueError("batch_size and grad_accum must be >= 1")
         if self.effective_batch != EFFECTIVE_BATCH:
             raise ValueError(
-                f"batch_size*grad_accum must be {EFFECTIVE_BATCH} (got {self.effective_batch}); "
-                "keeping it fixed makes 'steps' comparable across GPUs"
+                f"effective batch must be {EFFECTIVE_BATCH} "
+                f"(batch_size*grad_accum={self.effective_batch}); keeping it fixed makes "
+                "'steps' comparable across GPUs"
             )
         if not 0 < self.learning_rate < 1e-2:
             raise ValueError(f"learning_rate {self.learning_rate} outside (0, 1e-2)")
