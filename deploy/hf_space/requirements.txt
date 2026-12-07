@@ -1,0 +1,9 @@
+# Space runtime. Keep chatterbox-tts pinned: 0.1.7 is what the weights were
+# trained and exported against, and the loader path differs in other versions.
+chatterbox-tts==0.1.7
+torch==2.7.1
+torchaudio==2.7.1
+soundfile>=0.12
+librosa>=0.10
+numpy<2.3
+huggingface_hub>=0.25
